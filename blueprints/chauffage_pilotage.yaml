@@ -1,155 +1,170 @@
+# Pilotage chauffage : blueprint d'automatisation Home Assistant
+#
+# Principe : à CHAQUE déclenchement, l'automatisation recalcule l'état voulu du
+# thermostat à partir de tout (interrupteur général, fenêtre, présence, consigne
+# manuelle, planning), au lieu de réagir à chaque événement isolément.
+# Ainsi, un changement de planning ne rallume jamais une pièce dont la fenêtre est
+# ouverte, et la fermeture d'une fenêtre remet la pièce dans l'état voulu à cet
+# instant (et non dans un état mémorisé à l'ouverture).
+#
+# Consigne manuelle : régler une température à la main fait passer le thermostat
+# en preset « none ». L'automatisation la respecte (elle se contente de rallumer le
+# thermostat) jusqu'au prochain changement de planning. Elle survit à l'ouverture
+# d'une fenêtre ; une absence l'annule (le thermostat passe en « away »).
+# Aucun helper n'est nécessaire : c'est le thermostat lui-même qui porte la consigne.
+#
+# Limites connues :
+# - une consigne manuelle égale à la valeur d'un preset (ex. 17,5 = eco) est vue par
+#   le thermostat comme ce preset, donc pas comme une consigne manuelle ;
+# - si le planning change pendant que Home Assistant est arrêté, une consigne
+#   manuelle est conservée au démarrage.
+
 blueprint:
   name: Pilotage chauffage
-  description: Gestion des différents modes de chauffage - Stop  Hors-gel  Auto confort Auto eco
-  domain: automation
-  source_url: https://github.com/tstelmaszyk/chauffage-home-assistant/blob/main/blueprint/chauffage_pilotage.yaml
+  description: |-
+    Pilote un thermostat (climate) avec un interrupteur général, un capteur de fenêtre, une présence et un planning.
 
+    **À chaque déclenchement, l'état voulu est recalculé**, dans cet ordre de priorité :
+    1. interrupteur général coupé → thermostat éteint ;
+    2. fenêtre ouverte → thermostat éteint ;
+    3. personne à la maison → preset « away » ;
+    4. consigne manuelle en cours → conservée ;
+    5. planning actif → preset « comfort », inactif → preset « eco ».
+
+    **Consigne manuelle** : régler une température à la main fait passer le thermostat en preset « none ». Cette consigne est respectée jusqu'au prochain changement de planning. Elle survit à l'ouverture d'une fenêtre ; une absence l'annule.
+
+    **Limites** : une consigne égale à la valeur d'un preset est vue comme ce preset ; un changement de planning survenu pendant que Home Assistant est arrêté n'annule pas une consigne manuelle.
+
+    **Prérequis** : un thermostat proposant les presets away, comfort et eco (par exemple generic_thermostat).
+  domain: automation
+  source_url: https://github.com/tstelmaszyk/home_assistant/blob/main/blueprints/chauffage_pilotage.yaml
+  homeassistant:
+    min_version: 2024.10.0
   input:
     entity_consigne:
-      name: Consigne
-      description: Champs d'entrée de la température de consigne (input number).
+      name: Thermostat
+      description: Thermostat (climate) de la pièce, avec les presets away, comfort et eco.
       selector:
         entity:
-          domain: climate
-    entity_sauvegarde:
-      name: Sauvegarde
-      description: sauvegarde de la temperature
-      selector:
-        entity:
-          domain: input_number
+          filter:
+            - domain: climate
     entity_activation:
-      name: Activation ou non du chauffage
-      description: Bouton switch à creer pour activer ou non le chauffage (été/hivers, arrêt long vacances ....)
+      name: Interrupteur général
+      description: Interrupteur (input_boolean) qui autorise le chauffage. Éteint, le thermostat est coupé (été, longues absences…).
       selector:
         entity:
-          domain: input_boolean
-    entity_precense:
-      name: Precense ou non à la maison
-      description: Switch pour indiquer ou non la précense dans le domicile
+          filter:
+            - domain: input_boolean
+    entity_presence:
+      name: Présence
+      description: Interrupteur (input_boolean) indiquant si quelqu'un est à la maison. Éteint, preset « away ».
       selector:
         entity:
-          domain: input_boolean
+          filter:
+            - domain: input_boolean
     entity_planning:
-      name: Calendrier
-      description: Horraire de chauffe
+      name: Planning
+      description: Planning (schedule) des périodes de confort. Actif, preset « comfort » ; inactif, preset « eco ». Un changement de planning met fin à une consigne manuelle.
       selector:
         entity:
-          domain: schedule
+          filter:
+            - domain: schedule
     entity_fenetre:
-          name: Fenètre
-          description: Capteur d'ouverture de fenêtre (sensor)
-          selector:
-            entity:
-              domain: binary_sensor
+      name: Fenêtre
+      description: Capteur d'ouverture (binary_sensor, classe opening). Ouvert, thermostat éteint ; fermé, état recalculé. Un capteur indisponible est traité comme une fenêtre fermée.
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
               device_class: opening
 
-alias: Pilotage chauffage
-description: ''
-trigger:
-  - platform: state
+# « to: null » : ne déclencher que sur un changement d'état, pas sur un simple
+# changement d'attribut (ex. next_event du planning), qui annulerait à tort une
+# consigne manuelle.
+triggers:
+  - trigger: state
     entity_id: !input entity_activation
-  - platform: state
-    entity_id: !input entity_precense
-  - platform: state
+    to: null
+  - trigger: state
+    entity_id: !input entity_presence
+    to: null
+  - trigger: state
     entity_id: !input entity_planning
-    id: trigger_planning
-  - platform: state
+    to: null
+    id: planning
+  - trigger: state
     entity_id: !input entity_fenetre
-    id: trigger_fenetre
+    to: null
+    id: fenetre
+  # Au démarrage de Home Assistant, remettre le thermostat dans l'état voulu.
+  - trigger: homeassistant
+    event: start
+    id: demarrage
 
-action:
-  - alias: récupération des données
-    variables:
-      entity_consigne: !input entity_consigne
-      entity_sauvegarde: !input entity_sauvegarde
-      current_consigne: "{{ state_attr(entity_consigne, 'temperature') }}"
-      previus_consigne: '{{ states(entity_sauvegarde) }}'
+variables:
+  thermostat: !input entity_consigne
+  planning: !input entity_planning
+  consigne_manuelle: "{{ state_attr(thermostat, 'preset_mode') == 'none' }}"
+
+actions:
   - choose:
-      # ----- Mode Hors-gel
+      # 1. Interrupteur général coupé : thermostat éteint.
       - conditions:
           - condition: state
             entity_id: !input entity_activation
             state: "off"
         sequence:
-          - service: climate.turn_off
+          - action: climate.turn_off
             target:
               entity_id: !input entity_consigne
-      # ----- Mode absent
+
+      # 2. Fenêtre ouverte : thermostat éteint. Il garde sa consigne et son preset,
+      #    ce qui permet de reprendre une consigne manuelle à la fermeture.
       - conditions:
           - condition: state
-            entity_id: !input entity_precense
-            state: "off"
-        sequence:
-          - service: climate.turn_on
-            target:
-              entity_id: !input entity_consigne
-          - service: climate.set_preset_mode
-            target:
-              entity_id: !input entity_consigne
-            data:
-              preset_mode: "away"
-      # ----- Fenetre to do turn Off
-      - conditions:
-          - alias: "A l'ouverture de la fenetre"
-            condition: and
-            conditions:
-              - condition: trigger
-                id: trigger_fenetre
-              - condition: state
-                entity_id: !input entity_fenetre
-                state: "on"
-        sequence:
-          - service: input_number.set_value
-            data_template:
-              entity_id: !input entity_sauvegarde
-              value: "{{ current_consigne }}"
-          - service: climate.turn_off
-            target:
-              entity_id: !input entity_consigne
-      - conditions:
-          - alias: "A la fermeture de la fenetre"
-            condition: and
-            conditions:
-              - condition: trigger
-                id: trigger_fenetre
-              - condition: state
-                entity_id: !input entity_fenetre
-                state: "off"
-        sequence:
-          - service: climate.set_temperature
-            data:
-              temperature: '{{previus_consigne}}'
-            target:
-              entity_id: !input entity_consigne
-          - service: climate.turn_on
-            target:
-              entity_id: !input entity_consigne
-      # ----- Mode Auto - eco
-      - conditions:
-          - condition: state
-            entity_id: !input entity_planning
-            state: "off"
-        sequence:
-          - service: climate.turn_on
-            target:
-              entity_id: !input entity_consigne
-          - service: climate.set_preset_mode
-            target:
-              entity_id: !input entity_consigne
-            data:
-              preset_mode: "eco"
-      # ----- Mode Auto - confort
-      - conditions:
-          - condition: state
-            entity_id: !input entity_planning
+            entity_id: !input entity_fenetre
             state: "on"
         sequence:
-          - service: climate.turn_on
+          - action: climate.turn_off
             target:
               entity_id: !input entity_consigne
-          - service: climate.set_preset_mode
+
+      # 3. Personne à la maison : preset away (annule une consigne manuelle).
+      - conditions:
+          - condition: state
+            entity_id: !input entity_presence
+            state: "off"
+        sequence:
+          - action: climate.turn_on
+            target:
+              entity_id: !input entity_consigne
+          - action: climate.set_preset_mode
             target:
               entity_id: !input entity_consigne
             data:
-              preset_mode: "comfort"
-mode: single
+              preset_mode: away
+
+      # 4. Consigne manuelle en cours (preset « none ») et le déclenchement n'est
+      #    pas un changement de planning : on la respecte, on rallume seulement.
+      - conditions:
+          - condition: template
+            value_template: "{{ (trigger.id | default('')) != 'planning' and consigne_manuelle }}"
+        sequence:
+          - action: climate.turn_on
+            target:
+              entity_id: !input entity_consigne
+
+    # 5. Sinon : le planning décide (comfort / eco).
+    default:
+      - action: climate.turn_on
+        target:
+          entity_id: !input entity_consigne
+      - action: climate.set_preset_mode
+        target:
+          entity_id: !input entity_consigne
+        data:
+          preset_mode: "{{ 'comfort' if is_state(planning, 'on') else 'eco' }}"
+
+# Le recalcul donne toujours le même résultat pour un même état : en cas
+# d'événements rapprochés, c'est le dernier qui doit l'emporter.
+mode: restart
