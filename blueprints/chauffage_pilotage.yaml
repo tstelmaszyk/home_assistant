@@ -13,6 +13,11 @@
 # d'une fenêtre ; une absence l'annule (le thermostat passe en « away »).
 # Aucun helper n'est nécessaire : c'est le thermostat lui-même qui porte la consigne.
 #
+# Confort forcé (facultatif) : un interrupteur qui, allumé, fait comme si le planning
+# était actif (ex. jour de télétravail). L'allumer ou l'éteindre met fin à une
+# consigne manuelle, comme un changement de planning. Sa durée éventuelle se gère en
+# dehors du blueprint (voir le README).
+#
 # Limites connues :
 # - une consigne manuelle égale à la valeur d'un preset (ex. 17,5 = eco) est vue par
 #   le thermostat comme ce preset, donc pas comme une consigne manuelle ;
@@ -22,16 +27,16 @@
 blueprint:
   name: Pilotage chauffage
   description: |-
-    Pilote un thermostat (climate) avec un interrupteur général, un capteur de fenêtre, une présence et un planning.
+    Pilote un thermostat (climate) avec un interrupteur général, un capteur de fenêtre, une présence, un planning et, en option, un interrupteur de confort forcé.
 
     **À chaque déclenchement, l'état voulu est recalculé**, dans cet ordre de priorité :
     1. interrupteur général coupé → thermostat éteint ;
     2. fenêtre ouverte → thermostat éteint ;
     3. personne à la maison → preset « away » ;
     4. consigne manuelle en cours → conservée ;
-    5. planning actif → preset « comfort », inactif → preset « eco ».
+    5. confort forcé ou planning actif → preset « comfort », sinon → preset « eco ».
 
-    **Consigne manuelle** : régler une température à la main fait passer le thermostat en preset « none ». Cette consigne est respectée jusqu'au prochain changement de planning. Elle survit à l'ouverture d'une fenêtre ; une absence l'annule.
+    **Consigne manuelle** : régler une température à la main fait passer le thermostat en preset « none ». Cette consigne est respectée jusqu'au prochain changement de planning ou de confort forcé. Elle survit à l'ouverture d'une fenêtre ; une absence l'annule.
 
     **Limites** : une consigne égale à la valeur d'un preset est vue comme ce preset ; un changement de planning survenu pendant que Home Assistant est arrêté n'annule pas une consigne manuelle.
 
@@ -77,6 +82,14 @@ blueprint:
           filter:
             - domain: binary_sensor
               device_class: opening
+    entity_forcage:
+      name: Confort forcé (facultatif)
+      description: Interrupteur (input_boolean) facultatif. Allumé, le preset « comfort » s'applique comme si le planning était actif. L'allumer ou l'éteindre met fin à une consigne manuelle. Laissé vide, rien ne change.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
 
 # « to: null » : ne déclencher que sur un changement d'état, pas sur un simple
 # changement d'attribut (ex. next_event du planning), qui annulerait à tort une
@@ -96,6 +109,13 @@ triggers:
     entity_id: !input entity_fenetre
     to: null
     id: fenetre
+  # Confort forcé : seulement les passages off <-> on. Un passage par « unavailable »
+  # (rechargement des input_boolean) ne doit pas annuler une consigne manuelle.
+  - trigger: state
+    entity_id: !input entity_forcage
+    from: ["off", "on"]
+    to: ["off", "on"]
+    id: forcage
   # Au démarrage de Home Assistant, remettre le thermostat dans l'état voulu.
   - trigger: homeassistant
     event: start
@@ -105,6 +125,9 @@ variables:
   thermostat: !input entity_consigne
   planning: !input entity_planning
   consigne_manuelle: "{{ state_attr(thermostat, 'preset_mode') == 'none' }}"
+  # entity_forcage vaut [] quand le paramètre est laissé vide : « length » protège ce cas.
+  forcage: !input entity_forcage
+  forcage_actif: "{{ forcage | length > 0 and is_state(forcage, 'on') }}"
 
 actions:
   - choose:
@@ -145,16 +168,17 @@ actions:
               preset_mode: away
 
       # 4. Consigne manuelle en cours (preset « none ») et le déclenchement n'est
-      #    pas un changement de planning : on la respecte, on rallume seulement.
+      #    ni un changement de planning ni un changement de confort forcé : on la
+      #    respecte, on rallume seulement.
       - conditions:
           - condition: template
-            value_template: "{{ (trigger.id | default('')) != 'planning' and consigne_manuelle }}"
+            value_template: "{{ (trigger.id | default('')) not in ['planning', 'forcage'] and consigne_manuelle }}"
         sequence:
           - action: climate.turn_on
             target:
               entity_id: !input entity_consigne
 
-    # 5. Sinon : le planning décide (comfort / eco).
+    # 5. Sinon : confort forcé ou planning actif → comfort ; sinon → eco.
     default:
       - action: climate.turn_on
         target:
@@ -163,7 +187,7 @@ actions:
         target:
           entity_id: !input entity_consigne
         data:
-          preset_mode: "{{ 'comfort' if is_state(planning, 'on') else 'eco' }}"
+          preset_mode: "{{ 'comfort' if forcage_actif or is_state(planning, 'on') else 'eco' }}"
 
 # Le recalcul donne toujours le même résultat pour un même état : en cas
 # d'événements rapprochés, c'est le dernier qui doit l'emporter.
